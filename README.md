@@ -1,7 +1,7 @@
 # Autopilot — the self-healing GPU cluster
 
-**Predicts a GPU failure ~100 seconds before it happens, then moves the running
-job to a safe GPU automatically. No human involved.**
+**Autopilot predicts a GPU failure about 100 seconds before it happens, then
+moves the running job to a safe GPU by itself. No human involved.**
 
 AI Innovation Hackathon 2026 · Daffodil International University
 Team **Cortex Crew** · Track: AI for Cluster Intelligence (Predictive Operations)
@@ -14,27 +14,198 @@ Team **Cortex Crew** · Track: AI for Cluster Intelligence (Predictive Operation
 
 ---
 
-## Quick start
+### In one paragraph
 
-No GPU required. Nothing to configure.
+Training a large AI model uses hundreds or thousands of GPUs locked together as
+one machine. If a single GPU dies, all of them stop and the job restarts from its
+last save point — hours of work, gone. Today's monitoring tools only report the
+death *after* it happens. But GPUs almost never die instantly: their temperature,
+memory-error rate and clock speeds drift for a minute or more first. Autopilot
+learns that drift. It reads 12 hardware sensors from every GPU every 2 seconds,
+feeds their *trends* to a machine-learning model that outputs a live countdown
+(*"GPU-0 fails in ~87 seconds"*), decides whether moving the job is actually worth
+the cost, picks the safest GPU to move it to, and performs the migration through
+Kubernetes — all before the failure occurs.
+
+**You can run the whole thing on a laptop with no GPU.** See
+[Quick start](#3-quick-start).
+
+---
+
+## Contents
+
+| | Section | For |
+|---|---|---|
+| 1 | [The problem](#1-the-problem) | Everyone |
+| 2 | [What Autopilot does](#2-what-autopilot-does) | Everyone |
+| 3 | [Quick start](#3-quick-start) | Anyone running it |
+| 4 | [What you see when it runs](#4-what-you-see-when-it-runs) | Anyone running it |
+| 5 | [Results](#5-results) | Evaluators |
+| 6 | [🏆 Final Round — Additional Challenge Task](#-final-round--additional-challenge-task) | **Judges** |
+| 7 | [How it works, in detail](#7-how-it-works-in-detail) | Engineers |
+| 8 | [What is real, and what is simulated](#8-what-is-real-and-what-is-simulated) | Evaluators |
+| 9 | [Testing and verifying](#9-testing-and-verifying) | Anyone checking claims |
+| 10 | [Configuration and deployment](#10-configuration-and-deployment) | Operators |
+| 11 | [API reference](#11-api-reference) | Integrators |
+| 12 | [Repository map](#12-repository-map) | Engineers |
+| 13 | [Glossary](#13-glossary) | **Read this if any term above was unfamiliar** |
+| 14 | [Questions we expect](#14-questions-we-expect) | Everyone |
+| 15 | [Team and attribution](#15-team-and-attribution) | — |
+
+Every acronym in this document — DCGM, ECC, XID, cordon, MTTR, Brier — is defined
+in plain English in the [Glossary](#13-glossary).
+
+---
+
+## 1. The problem
+
+### For anyone
+
+Imagine 16,000 people carrying one enormous table together. Everyone must step at
+exactly the same moment. If one person trips, **everybody** has to stop, walk back
+to the last spot they all remember, and start again.
+
+That is what training a large AI model looks like. The people are GPUs. The
+tripping is hardware failure. And at that scale, someone trips constantly.
+
+When Meta trained Llama 3 on **16,384 GPUs**, they recorded **419 unexpected
+failures in 54 days** — one every three hours. About 59% were GPU-related.
+
+The obvious question: *why not catch the person before they fall?* Right now,
+nobody does. The industry's tools shout **"someone fell!"** — never **"someone is
+about to."**
+
+### For engineers
+
+Large-scale training is **synchronous**: every step is an all-reduce across the
+whole job, so one degraded rank stalls the entire collective. The recovery path is
+a rollback to the last checkpoint, which discards work for *every* GPU in the job,
+not just the failed one.
+
+Existing tooling is **reactive by construction**:
+
+| Tool | What it reports | When |
+|---|---|---|
+| DCGM health checks | GPU is unhealthy | After the fault is already fatal |
+| XID error alerts | The driver logged a fatal error | ~24 s before the job dies |
+| Prometheus threshold rules | A sensor crossed a fixed line | Only if the fault crosses that exact line |
+
+But GPUs rarely die silently. Corrected memory errors climb, memory temperature
+pulls away from core temperature, clocks drift, power draw becomes unstable —
+for a minute or more beforehand. **That early-warning window is thrown away**,
+because a static threshold cannot see a trend. It only sees a level.
+
+Autopilot's entire thesis is that **the trend is the signal**.
+
+---
+
+## 2. What Autopilot does
+
+A closed loop, running continuously, every 2 seconds:
+
+```
+   ┌──────────┐   ┌───────────┐   ┌──────────┐   ┌────────────┐
+   │  WATCH   │──▶│  PREDICT  │──▶│  DECIDE  │──▶│    HEAL    │
+   ├──────────┤   ├───────────┤   ├──────────┤   ├────────────┤
+   │ 12 DCGM  │   │ LightGBM  │   │ auditor  │   │ Kubernetes │
+   │ sensors  │   │ countdown │   │ + policy │   │ cordon,    │
+   │ per GPU  │   │ P(fail)   │   │ move or  │   │ evict,     │
+   │ every 2s │   │ in ≤90s   │   │ wait?    │   │ reschedule │
+   └──────────┘   └───────────┘   └──────────┘   └────────────┘
+        │                                              │
+        └──────────────── every 2 seconds ─────────────┘
+```
+
+1. **Watch** — read 12 GPU vitals every 2 seconds via NVIDIA DCGM
+   ([which 12](#the-12-signals)).
+2. **Predict** — a calibrated LightGBM model reads the *trend* of those vitals
+   ([67 features](#the-67-features): lag, slope, volatility, acceleration) and
+   emits a live countdown — *"GPU-0 fails in ~87 seconds."*
+3. **Decide** — score every healthy GPU, pick the safest, and verify that moving
+   is worth more than it costs ([the auditor](#-final-round--additional-challenge-task)).
+4. **Heal** — cordon the dying GPU, checkpoint the job, evict it, and reschedule
+   onto healthy hardware. Training continues.
+
+Most monitoring projects stop at step 2 and raise a warning. **This one acts.**
+
+### One incident, second by second
+
+This is what a real run looks like. Times are from injection.
+
+| Time | What happens inside | What you see on screen |
+|---|---|---|
+| `+0s` | Fault injected into GPU-0 | Red banner: **fault injected into GPU-0** |
+| `+0–40s` | Degradation begins. Corrected ECC errors tick up, memory temp starts pulling away from core temp. Still below every static threshold | Nothing obvious. Numbers creep |
+| `~+40s` | The *rate of change* becomes distinctive. Model probability crosses the decision threshold | Risk bar turns amber, then red |
+| `~+45s` | Second consecutive breach — hysteresis satisfied, the controller is allowed to act | Card reads **AT RISK**, countdown appears: *fails in ~68s* |
+| `~+46s` | **Cost check:** is moving worth it? Compares migration cost against work at risk | Decision log gains an entry |
+| `~+46s` | **Target scoring:** every healthy GPU scored 0–100, safest wins | *"Chose GPU-2 (88/100) over GPU-1 (62/100) — lower failure risk"* |
+| `~+47s` | Cordon GPU-0 → checkpoint → evict → reschedule on GPU-2 | Card reads **DRAINING** (amber) |
+| `~+52s` | Job running on the new GPU | Green banner: **HEALED**. Card shows *job migrated · zero work lost* |
+| `~+55s` | Incident report written and delivered | Blue banner: **incident report sent to admin** |
+| — | Failure would have occurred around here | It never does |
+
+The gap at `+0–40s` is the whole point: it is time that today's tools do not have.
+
+---
+
+## 3. Quick start
+
+**No GPU required. No cluster required. Nothing to configure.** The default mode
+runs a physics-based GPU simulator on your laptop.
+
+### Prerequisites
+
+| Needed | Version | Check with | If missing |
+|---|---|---|---|
+| Python | 3.11+ | `python3 --version` | [python.org](https://www.python.org/downloads/) |
+| `uv` | any | `uv --version` | `curl -LsSf https://astral.sh/uv/install.sh \| sh` |
+| Node + `bun` *(portal only)* | Node 18+ | `bun --version` | `curl -fsSL https://bun.sh/install \| bash` |
+
+No `uv` or `bun`? Expand **Manual setup** below — plain `venv`, `pip` and `npm`
+work fine.
+
+### Three commands
 
 ```bash
 git clone https://github.com/kawsher-hridoy/autopilot.git
 cd autopilot
-make install
-make train
-make demo
+
+make install     # ~2 min  — creates .venv, installs Python deps + portal deps
+make train       # ~2-3 min — generates 520 episodes and trains the model (CPU only)
+make demo        # starts all three services and prints the URLs
 ```
 
-Open **<http://localhost:5173>** and click **INJECT FAULT** on any GPU card.
+Then open **<http://localhost:5173>** and click **INJECT FAULT** on any GPU card.
 
-| Service | URL |
-|---|---|
-| **Public portal** — the main screen | <http://localhost:5173> |
-| Operations dashboard | <http://localhost:8501> |
-| API documentation | <http://localhost:8000/docs> |
+> The trained model is **not** committed to the repo — `make train` builds it. It
+> is fully deterministic (fixed seeds), so you will reproduce the numbers in
+> [Results](#5-results) exactly. `make demo` will train automatically if you skip
+> the step.
 
-`make install` takes ~2 min · `make train` takes ~3 min on CPU.
+### The three services, and which one to look at
+
+| Service | URL | What it is | Look here if you are… |
+|---|---|---|---|
+| **Public portal** | <http://localhost:5173> | React app. The demo screen — GPU cards, live banners, decision log | …watching the demo. **Start here** |
+| Operations dashboard | <http://localhost:8501> | Streamlit. Dense operator view — raw telemetry charts, audit tables, model internals | …inspecting the data behind a decision |
+| API + docs | <http://localhost:8000/docs> | FastAPI with interactive Swagger UI | …integrating, or driving the demo by script |
+
+All three read the same backend. The portal is the story; the dashboard is the
+evidence.
+
+### Other useful commands
+
+```bash
+make help        # list every target
+make verify      # end-to-end proof in ~90 s, printed as text (no browser needed)
+make watch       # live cluster state in the terminal
+make api         # API only        (:8000)
+make dashboard   # Streamlit only  (:8501)
+make portal      # React portal    (:5173)
+make kind        # spin up a real 4-node Kubernetes cluster
+make clean       # delete the local database and caches
+```
 
 <details>
 <summary><b>No <code>make</code>, <code>uv</code> or <code>bun</code>? Manual setup</b></summary>
@@ -46,7 +217,7 @@ Open **<http://localhost:5173>** and click **INJECT FAULT** on any GPU card.
 python3 -m venv .venv
 .venv/bin/pip install -e .
 
-# 2 — Train the failure model (~3 min, CPU only)
+# 2 — Train the failure model (~2-3 min, CPU only)
 .venv/bin/python -m autopilot.model.train
 
 # 3 — Backend API
@@ -58,50 +229,113 @@ python3 -m venv .venv
 # 5 — Public portal (third terminal)
 cd portal && npm install && npm run dev
 ```
+
+Note: `scripts/demo.sh` expects `.venv/` to exist, so create it with the name
+above.
+</details>
+
+<details>
+<summary><b>Troubleshooting</b></summary>
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| Cards say *"collecting telemetry…"* and never change | Normal for the first ~15–30 s — the model needs a trailing window of history before a trend exists | Wait. A progress bar fills |
+| **INJECT FAULT** button is not visible | The button only renders on a GPU that is `healthy` **and** finished warming up | Wait for warm-up, or press **Reset** |
+| Portal loads but every value is blank | The API on :8000 is not running or not reachable | Check <http://localhost:8000/health>. Look at `.run/api.log` |
+| `make demo` exits with *"No venv"* | `make install` did not complete | Re-run `make install`, or use the manual setup above |
+| `Address already in use` | Ports 8000 / 8501 / 5173 are taken by an older run | `pkill -f uvicorn` and `pkill -f streamlit`, then retry. The ports are fixed in the `Makefile` if you need to change them |
+| *"Skipping portal"* during `make demo` | `portal/node_modules` is missing | `cd portal && bun install` (or `npm install`) |
+| No model found | `make train` was never run | `make train`, or just re-run `make demo` — it trains on demand |
+| A fault was injected but nothing happened after 2 min | The cost model may have **declined** the move on purpose | Open the decision log — a `HELD` entry with its arithmetic is a correct outcome, not a bug |
+| Incident reports look templated, not AI-written | `AUTOPILOT_NARRATOR_API_KEY` is unset | Expected and safe — see [Configuration](#configuration). The template is always accurate |
+
+Logs for every service live in `.run/` after `make demo`: `api.log`,
+`dashboard.log`, `portal.log`.
 </details>
 
 ---
 
-## The problem
+## 4. What you see when it runs
 
-Large AI models train on thousands of GPUs acting as **one machine**. At that
-scale, hardware failure is the steady state, not an edge case.
-
-When Meta trained Llama 3 on 16,384 H100s, they logged **419 unexpected failures
-in 54 days** — one every three hours. About 59% were GPU-related.
-
-Because training is **synchronous**, one dying GPU stalls *all* of them. The
-cluster rolls back to its last checkpoint and every GPU loses its work.
-
-Existing tooling is **reactive**. DCGM health checks and Prometheus alerts report
-a GPU as unhealthy *after* it has already taken the job down. But GPUs rarely die
-silently — memory errors climb, temperature creeps, clock speeds drift for a
-minute or more beforehand. **That early-warning window is discarded.**
-
-## What Autopilot does
-
-A closed loop, running continuously:
+### The portal, top to bottom
 
 ```
- WATCH  ─────→  PREDICT  ─────→  DECIDE  ─────→  HEAL
- DCGM           LightGBM         auditor         Kubernetes
- telemetry      countdown        + policy        cordon/evict
+┌──────────────────────────────────────────────────────────────────────────┐
+│  🛰  AUTOPILOT          ● CLUSTER HEALTHY      SYNTHETIC · SIMULATED     │  ← mode badges, never hidden
+├──────────────────────────────────────────────────────────────────────────┤
+│  healed 3   ·   mean MTTR 12.4s   ·   mean lead 98s   ·   75 GPU-h saved │  ← cumulative impact
+├──────────────────────────────────────────────────────────────────────────┤
+│  ┌────────────┐ ┌────────────┐ ┌────────────┐ ┌────────────┐             │
+│  │ GPU-0      │ │ GPU-1      │ │ GPU-2      │ │ GPU-3      │             │  ← one card per GPU
+│  │    AT RISK │ │    HEALTHY │ │    HEALTHY │ │    HEALTHY │             │
+│  │            │ │            │ │            │ │            │             │
+│  │ risk   82% │ │ risk    3% │ │ risk    2% │ │ risk    4% │             │
+│  │ ██████████ │ │ █          │ │ █          │ │ █          │             │
+│  │            │ │            │ │            │ │            │             │
+│  │ fails in   │ │            │ │            │ │            │             │
+│  │    ~68s    │ │            │ │            │ │            │             │  ← the countdown
+│  │            │ │            │ │            │ │            │             │
+│  │ core   91°C│ │ core   68°C│ │ core   67°C│ │ core   69°C│             │
+│  │ mem    97°C│ │ mem    74°C│ │ mem    73°C│ │ mem    75°C│             │
+│  │ power 203W │ │ power 182W │ │ power 179W │ │ power 184W │             │
+│  │            │ │            │ │            │ │            │             │
+│  │ ECC corr 47│ │ ECC corr  1│ │ ECC corr  0│ │ ECC corr  2│             │
+│  │ uncorr    0│ │ uncorr    0│ │ uncorr    0│ │ uncorr    0│             │
+│  │            │ │            │ │            │ │            │             │
+│  │ ▶ llm-tr-0 │ │ ▶ llm-tr-1 │ │ ▶ llm-tr-2 │ │ ▶ llm-tr-3 │             │
+│  │ [CHECKPT]  │ │ [CHECKPT]  │ │ [CHECKPT]  │ │ [CHECKPT]  │             │
+│  │            │ │  [INJECT]  │ │  [INJECT]  │ │  [INJECT]  │             │  ← only on healthy GPUs
+│  └────────────┘ └────────────┘ └────────────┘ └────────────┘             │
+├──────────────────────────────────────────────────────────────────────────┤
+│  Pipeline: WATCH ─▶ PREDICT ─▶ DECIDE ─▶ HEAL     (stage lights up live)  │
+│  Charts:   failure probability · temperature · ECC rate, per GPU          │
+│  Decision log · False alarm report · Event log · Incidents · Model quality│
+└──────────────────────────────────────────────────────────────────────────┘
 ```
 
-1. **Watch** — read 12 GPU vitals every 2 seconds via NVIDIA DCGM.
-2. **Predict** — a calibrated LightGBM model reads the *trend* of those vitals
-   (67 features: lag, slope, volatility, acceleration) and emits a live
-   countdown — *"GPU-0 fails in ~87 seconds."*
-3. **Decide** — score every healthy GPU, pick the safest, and verify that moving
-   is worth more than it costs.
-4. **Heal** — cordon the dying GPU, checkpoint the job, evict it, and reschedule
-   onto healthy hardware. Training continues uninterrupted.
+### The six GPU states
 
-Most monitoring projects stop at step 2 and raise a warning. **This one acts.**
+| Badge | Colour | Means |
+|---|---|---|
+| **HEALTHY** | green | Below threshold. Running its job normally |
+| **AT RISK** | red, pulsing | Model probability crossed the threshold. Countdown is live |
+| **HOLDING** | blue | Predicted to fail — but the cost model decided **not** to move. The reason is shown |
+| **DRAINING** | amber | Migration in progress: cordon → checkpoint → evict → reschedule |
+| **HEALED** | green | Job successfully moved. *"zero work lost"* |
+| **FAILED** | grey | The GPU died before anything could be done (only reachable if the controller is disabled) |
+
+The cluster banner above the cards mirrors this: **CLUSTER HEALTHY** →
+**AUTOPILOT HEALING** → **AUTOPILOT HOLDING** → **CLUSTER DEGRADED**.
+
+### The three banners
+
+These appear across the top and are the things to watch during a demo:
+
+| Banner | Colour | Fires when |
+|---|---|---|
+| **fault injected into GPU-*n*** | red | You press INJECT FAULT — confirms the injection actually landed |
+| **HEALED — job migrated to GPU-*n*** | green | The migration completed |
+| **incident report sent to admin** | blue | The written incident report was generated and delivered |
+
+### Running the demo
+
+1. Open <http://localhost:5173>. Wait ~15–30 s for the risk bars to appear — the
+   model needs a window of history before a trend exists.
+2. Click **INJECT FAULT** on GPU-0. A red banner confirms it.
+3. Nothing visibly changes for ~40 s while the fault ramps. Then the risk bar
+   climbs and a countdown appears.
+4. Autopilot scores the healthy GPUs, cordons GPU-0, migrates the job → green
+   **HEALED** banner, then a blue **incident report sent** banner.
+5. Press **Reset**. It is repeatable on command, as many times as you like.
+
+**To see it decline to move:** press **CHECKPOINT** on a GPU, then **INJECT
+FAULT** on that same GPU. With almost no work at risk it goes to **HOLDING** and
+shows the arithmetic behind its refusal. Full walkthrough:
+[Demonstrating both required cases](#demonstrating-both-required-cases).
 
 ---
 
-## Results
+## 5. Results
 
 Measured on **156 held-out episodes** the model never trained on, compared
 against the static alert rules production clusters use today:
@@ -115,16 +349,24 @@ against the static alert rules production clusters use today:
 | Any XID error | 1.00 | 0.29 | 100% | **24 s** |
 | **Autopilot** | **0.87** | **0.94** | **100%** | **100 s** |
 
+**How to read this table.** *Caught* is the share of failures the rule detected at
+all. *Lead time* is how long before death it fired. A rule can have perfect
+precision and still be useless if it fires too late to act on.
+
 **The key comparison:** XID errors — the signal NVIDIA's own tooling alerts on —
-catch every failure, but only **24 seconds** before death. Autopilot catches the
-same failures **100 seconds** ahead.
+catch every failure, but only **24 seconds** before death. That is not enough time
+to checkpoint and migrate a job. Autopilot catches the same failures **100 seconds**
+ahead, which is.
 
 > Existing tools hand you an obituary. Autopilot hands you a head start.
 
 Supporting metrics: F1 0.90 · PR-AUC 0.94 · Brier 0.024 (well calibrated) ·
-lead time p10–p90 76–132 s. Train precision 0.93 vs test 0.87 — not overfit.
+lead time p10–p90 76–132 s. Train precision 0.93 vs test 0.87 — the gap is small,
+so the model is not overfit.
 
-Reproduce all of it with `make train`.
+Reproduce all of it with `make train` — the seeds are fixed, so the numbers are
+the numbers. Why this evaluation is trustworthy:
+[Why the evaluation holds up](#why-the-evaluation-holds-up).
 
 ---
 
@@ -366,7 +608,139 @@ in the model, feature pipeline or telemetry layer changed.
 
 ---
 
-## What is real, and what is simulated
+## 7. How it works, in detail
+
+### The 12 signals
+
+Every 2 seconds, each GPU reports these. The field names are **real DCGM
+identifiers**, so the same code consumes a simulator and a live `dcgm-exporter`
+without modification.
+
+| DCGM field | Unit | What it is | Why it matters for failure |
+|---|---|---|---|
+| `DCGM_FI_DEV_GPU_TEMP` | °C | Core temperature | Cards throttle near 83 °C; sustained heat degrades silicon |
+| `DCGM_FI_DEV_MEMORY_TEMP` | °C | Memory (HBM/GDDR) temperature | **Memory pulling away from core is the ECC signature** |
+| `DCGM_FI_DEV_POWER_USAGE` | W | Board power draw | Instability shows up as variance before it shows up as a level |
+| `DCGM_FI_DEV_SM_CLOCK` | MHz | Compute clock | Drops when throttling or when power delivery falters |
+| `DCGM_FI_DEV_MEM_CLOCK` | MHz | Memory clock | Same, for the memory subsystem |
+| `DCGM_FI_DEV_GPU_UTIL` | % | Compute utilisation | Context: separates a real fault from a workload change |
+| `DCGM_FI_DEV_MEM_COPY_UTIL` | % | Memory-bandwidth utilisation | Same |
+| `DCGM_FI_DEV_FB_USED` | MiB | Framebuffer (VRAM) in use | Drives the memory term in target scoring |
+| `DCGM_FI_DEV_ECC_SBE_VOL_TOTAL` | count | Single-bit errors — **corrected** | Common and survivable. **Their acceleration is the earliest warning** |
+| `DCGM_FI_DEV_ECC_DBE_VOL_TOTAL` | count | Double-bit errors — **uncorrectable** | Fatal, and *late*. By the time this moves, the job is already dying |
+| `DCGM_FI_DEV_PCIE_REPLAY_COUNTER` | count | PCIe retransmissions | Link instability |
+| `DCGM_FI_DEV_XID_ERRORS` | count | Driver-level fatal errors | What NVIDIA's tooling alerts on — ~24 s of warning |
+
+The distinction between the last four and the first eight matters: they are
+**monotonic counters**, so their raw value says more about uptime than health.
+They are differentiated into per-second rates before use.
+
+### The 67 features
+
+Raw values do not predict failure. A GPU at 78 °C might be perfectly healthy or
+ten seconds from death; what separates them is whether that temperature is flat
+or climbing, and how fast. So over a trailing **30-second window** (15 samples),
+each signal becomes five numbers:
+
+| Suffix | Meaning | What it catches |
+|---|---|---|
+| `_now` | Current value | What a threshold rule would use — and all it would use |
+| `_delta` | Change across the window | Direction of travel |
+| `_slope` | Least-squares slope per second | The trend itself |
+| `_std` | Volatility | Instability appears here before the mean moves |
+| `_accel` | Change in slope between window halves | Curvature — *is the trend steepening?* |
+
+The arithmetic:
+
+```
+  8 gauge signals   × 5 statistics                = 40
+  4 counter signals × (5 statistics + 1 total)    = 24
+  3 domain composites                             =  3
+                                                    ──
+                                                    67 features
+```
+
+The three composites encode domain knowledge a tree cannot easily discover on its
+own:
+
+| Composite | Formula | Signature it captures |
+|---|---|---|
+| `mem_core_temp_gap` | memory temp − core temp | Memory failing *ahead of* the core — the ECC pattern |
+| `clock_power_ratio` | SM clock ÷ power draw | MHz per watt collapsing = throttling or power instability |
+| `thermal_headroom` | 83 − core temp | Distance to the throttle point |
+
+The same `FeatureExtractor` class serves both offline training and live scoring,
+so **train/serve skew is structurally impossible**.
+
+### The model
+
+| | |
+|---|---|
+| Algorithm | LightGBM (gradient-boosted trees) |
+| Target | `P(this GPU fails within the next 90 seconds)` |
+| Calibration | Isotonic regression — so "0.65" genuinely means 65% |
+| Training data | 520 simulated episodes: 260 healthy, 260 faulty |
+| Split | **By whole episode**, never by row — 70% train / 30% test, then 25% of train carved off as validation |
+| Threshold | Chosen **on validation**: the lowest threshold still holding precision ≥ 0.85, then maximum recall among those |
+| Training cost | ~2–3 minutes, CPU only, no GPU required |
+
+**What an "episode" is.** One simulated GPU's life, start to finish: a warm-up
+period of 60–140 s at healthy baselines, then either nothing (a healthy episode,
+200–340 s long, containing benign anomalies) or a fault injected at a randomised
+moment followed by 260 s of degradation. Each 2-second sample inside an episode is
+labelled `1` if failure occurs within 90 s, `0` otherwise.
+
+**Why the split is by episode.** Two samples 2 seconds apart from the same GPU are
+nearly identical. A random row-wise split puts near-copies on both sides and
+produces meaningless ~0.99 scores. Whole episodes go to one side or the other.
+
+**Why healthy episodes contain benign anomalies.** Real healthy GPUs also throw
+thermal spikes, workload phase changes and error bursts that look alarming and
+never lead to failure. Without them in the negative class, the task collapses to
+*"did anything move?"* and any threshold scores perfectly.
+
+**Fault modes and their mix.** Three modes are simulated —
+`ecc_memory`, `thermal_runaway`, `power_instability` — sampled at **25% / 44% /
+31%**. Those weights come from a published field study of 1,250 GPUs, not from a
+uniform guess. See [Data provenance](#data-provenance).
+
+### The controller
+
+Prediction alone is not enough; acting on every spike would be worse than not
+acting at all. The policy layer:
+
+| Guard | Value | Why |
+|---|---|---|
+| Decision threshold | selected on validation | Below it, nothing happens |
+| **Hysteresis** | 2 consecutive breaches | A single noisy sample must never drain a healthy GPU |
+| **Cooldown** | 60 s per GPU | Prevents action storms on the same card |
+| **Cost check** | ratio ≥ 1.25 | Moving must be clearly better than waiting |
+| **Target scoring** | 0–100 | The destination must itself be safe |
+| Control mode | `autonomous` \| `recommend_only` | `recommend_only` requires a human to approve every drain |
+
+If no candidate qualifies, the system **escalates to an operator** rather than
+guessing — visible in the log as *"no healthy GPU available to migrate onto."*
+
+### The heal
+
+| Step | Simulated orchestrator | Kubernetes orchestrator |
+|---|---|---|
+| 1. Cordon | Mark unschedulable in memory | `kubectl cordon` equivalent — patch `spec.unschedulable` |
+| 2. Checkpoint | Record checkpoint time | Record checkpoint time |
+| 3. Evict | Remove job from GPU | **Eviction API** on the pod |
+| 4. Reschedule | Place on chosen GPU | New Job with node affinity — required *"is a GPU node"*, preferred *"is the chosen node"* |
+| 5. Confirm | Job state → running | Poll until the named job's pod reaches `Running` |
+
+The Kubernetes path is real. Verified with `kubectl`: the evicted pod enters
+`Terminating` on the cordoned node while a replacement reaches `Running` on
+another.
+
+---
+
+## 8. What is real, and what is simulated
+
+Hackathon projects invite exactly one question — *how much of this is a demo?*
+The answer is on screen at all times, in two badges the UI never hides.
 
 | Layer | Default (`synthetic`) | With real hardware (`dcgm`) |
 |---|---|---|
@@ -377,12 +751,8 @@ in the model, feature pipeline or telemetry layer changed.
 | Controller & auditor | **identical** | **identical** |
 | Orchestration | In-memory scheduler | **Real Kubernetes** cordon/evict/reschedule |
 
-The seam is a single environment variable, and the UI displays which mode is
-active at all times — it is never hidden.
-
-The Kubernetes column is not aspirational. Verified with `kubectl`: the evicted
-pod enters `Terminating` on the cordoned node while a replacement reaches
-`Running` on another.
+The seam is a single environment variable. Four of the six layers are the *same
+code object* on both paths — not a parallel implementation.
 
 ### Data provenance
 
@@ -422,42 +792,43 @@ rolled-back work × 100 GPUs).
 
 ---
 
-## Testing the system
+## 9. Testing and verifying
 
-### The standard demo
-
-1. Open <http://localhost:5173>. Wait ~30 seconds for risk bars to appear — the
-   model needs a window of history before it can predict.
-2. Click **INJECT FAULT** on GPU-0. A red banner confirms the injection.
-3. Nothing visibly changes for ~60 seconds while the fault ramps. Then the risk
-   bar climbs and a countdown appears.
-4. Autopilot scores the healthy GPUs, cordons GPU-0, and migrates the job — a
-   green **HEALED** banner appears, followed by a blue **incident report sent**
-   banner.
-5. Press **Reset**. The demo is repeatable on command.
-
-### Seeing it decline to move
-
-Press **CHECKPOINT** on a GPU, then **INJECT FAULT** on that same GPU. With
-almost no work at risk, the system enters **HOLDING** and shows the arithmetic
-behind its refusal.
-
-### End-to-end verification
+### End-to-end verification, no browser needed
 
 ```bash
 make verify
 ```
 
-Runs the real engine, real model and a real migration in ~90 seconds, printing
-the full sequence as text. Expected output:
+Runs the real engine, the real trained model and a real migration in ~90 seconds,
+printing the full sequence as text:
 
 ```
-✓ Telemetry flowing, model scoring live
-Injecting ECC memory fault into GPU-0…
-✓ DETECTED at +47s — P=0.79, countdown ~68s
-✓ HEALED at +59s
-✓ Job 'llm-train-gpu0' now on GPU-1 (state=running)
-✓ PASS — predicted, decided, and healed autonomously in 12.0s
+================================================================
+  AUTOPILOT — end-to-end verification
+================================================================
+
+  Cluster: 4 GPUs, job 'llm-train-gpu0' on GPU-0
+  Warming up feature windows…
+  ✓ Telemetry flowing, model scoring live
+
+  Injecting ECC memory fault into GPU-0…
+  ✓ DETECTED at +47s — P=0.79, countdown ~68s
+  ✓ HEALED at +59s
+  ✓ GPU-0 drained: True
+  ✓ Job 'llm-train-gpu0' now on GPU-1 (state=running)
+
+----------------------------------------------------------------
+  Lead time (predicted)   ~68s
+  Detection latency       47.0s after injection
+  MTTR (detect → healed)  12.0s
+  Peak probability        0.79
+  Audit log entries       3
+  GPU-hours saved         25.0
+
+================================================================
+  ✓ PASS — predicted, decided, and healed autonomously in 12.0s
+================================================================
 ```
 
 ### Live cluster state in the terminal
@@ -481,7 +852,22 @@ make train
 ```
 
 Regenerates 520 episodes, retrains, and prints the full evaluation including the
-static-rule comparison table.
+static-rule comparison table from [Results](#5-results). Seeds are fixed
+(`42` for generation, `7` and `17` for the splits), so the output is
+deterministic.
+
+### Driving it from the command line
+
+Everything the UI does is an HTTP call, so the whole demo scripts cleanly:
+
+```bash
+curl -s localhost:8000/health | jq
+curl -s -X POST localhost:8000/api/inject -H 'content-type: application/json' \
+     -d '{"gpu_id": 0, "mode": "ecc_memory"}'
+watch -n2 "curl -s localhost:8000/api/state | jq '.gpus[] | {gpu_id, status, p: .prediction.probability}'"
+curl -s localhost:8000/api/decisions | jq '.[0]'
+curl -s -X POST localhost:8000/api/reset
+```
 
 ### Against real Kubernetes
 
@@ -505,7 +891,8 @@ worker nodes and least-privilege RBAC for the controller.
 
 Requires a KVM-virtualised VM with root access, ECC-capable GPUs (RTX A4000,
 A100), `nv-hostengine` running in standalone mode, and `dcgm-exporter` scraped by
-Prometheus. Container platforms without systemd cannot perform fault injection.
+Prometheus. Container platforms without systemd cannot perform fault injection,
+which is why a plain cloud container will not work for this path.
 
 ```bash
 export AUTOPILOT_TELEMETRY_SOURCE=dcgm
@@ -516,7 +903,32 @@ make demo
 
 ---
 
-## Deployment
+## 10. Configuration and deployment
+
+### Configuration
+
+All configuration is environment-driven. Copy `.env.example` to `.env`.
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `AUTOPILOT_TELEMETRY_SOURCE` | `synthetic` | `dcgm` for real hardware |
+| `AUTOPILOT_ORCHESTRATOR` | `simulated` | `kubernetes` for real cluster actions |
+| `AUTOPILOT_CONTROL_MODE` | `autonomous` | `recommend_only` requires human approval before every drain |
+| `AUTOPILOT_GPU_COUNT` | `4` | Number of GPUs in the cluster |
+| `AUTOPILOT_SAMPLE_INTERVAL_S` | `2.0` | Telemetry and scoring cadence |
+| `AUTOPILOT_HORIZON_S` | `90.0` | Prediction horizon — *fails within N seconds* |
+| `AUTOPILOT_FEATURE_WINDOW_S` | `30.0` | Trailing window for trend features |
+| `AUTOPILOT_DECISION_THRESHOLD` | `0.60` | Fallback only — the trained model ships its own threshold, chosen on validation |
+| `AUTOPILOT_CONSECUTIVE_HITS_REQUIRED` | `2` | Hysteresis |
+| `AUTOPILOT_ACTION_COOLDOWN_S` | `60.0` | Minimum gap between actions on one GPU |
+| `AUTOPILOT_PROMETHEUS_URL` | `http://localhost:9090` | Where `dcgm-exporter` is scraped |
+| `AUTOPILOT_K8S_NAMESPACE` | `autopilot` | Namespace for workload jobs |
+| `AUTOPILOT_NARRATOR_ENABLED` | `true` | Written incident reports |
+| `AUTOPILOT_NARRATOR_API_KEY` | *unset* | Anthropic API key for incident reports. Without it, a deterministic template is used — always accurate, never a demo risk |
+
+The narrator key is deliberately **not** the ambient `ANTHROPIC_API_KEY`: in
+development environments that variable often points at tooling credentials that
+are not meant to serve application traffic.
 
 ### Local / single machine
 
@@ -533,48 +945,36 @@ cd portal && npm run build && npx serve dist
 ```
 
 The API must run as a **single worker**: the control loop holds in-memory cluster
-state, so multiple workers would each run their own loop.
+state, so multiple workers would each run their own independent loop and fight
+each other.
 
 For a real cluster, deploy the controller as a Kubernetes Deployment using the
 `autopilot-controller` ServiceAccount created by `scripts/kind-up.sh`, which
 grants only the verbs the heal loop needs (`get`/`list`/`watch`/`patch` on nodes,
 plus `pods/eviction`).
 
-### Configuration
-
-All configuration is environment-driven. Copy `.env.example` to `.env`.
-
-| Variable | Default | Purpose |
-|---|---|---|
-| `AUTOPILOT_TELEMETRY_SOURCE` | `synthetic` | `dcgm` for real hardware |
-| `AUTOPILOT_ORCHESTRATOR` | `simulated` | `kubernetes` for real cluster actions |
-| `AUTOPILOT_CONTROL_MODE` | `autonomous` | `recommend_only` requires human approval |
-| `AUTOPILOT_GPU_COUNT` | `4` | Number of GPUs in the cluster |
-| `AUTOPILOT_SAMPLE_INTERVAL_S` | `2.0` | Telemetry and scoring cadence |
-| `AUTOPILOT_HORIZON_S` | `90.0` | Prediction horizon |
-| `AUTOPILOT_PROMETHEUS_URL` | `http://localhost:9090` | Where `dcgm-exporter` is scraped |
-| `AUTOPILOT_K8S_NAMESPACE` | `autopilot` | Namespace for workload jobs |
-| `AUTOPILOT_NARRATOR_API_KEY` | *unset* | Anthropic API key for incident reports. Without it, a deterministic template is used |
-
 ---
 
-## API reference
+## 11. API reference
+
+Interactive docs at <http://localhost:8000/docs> once running.
 
 | Method | Endpoint | Purpose |
 |---|---|---|
 | `GET` | `/health` | Liveness and active modes |
 | `GET` | `/api/state` | Full cluster state — the primary polling endpoint |
-| `GET` | `/api/stream` | Server-sent events for live updates |
+| `GET` | `/api/stream` | Server-sent events for live push updates |
+| `GET` | `/api/gpus/{gpu_id}/history` | Time series for one GPU |
 | `GET` | `/api/decisions` | Decision log — the audit table |
 | `GET` | `/api/false-alarms` | False-alarm rate and counts |
 | `GET` | `/api/metrics` | Held-out model evaluation, including baselines |
 | `GET` | `/api/events` | Event log |
 | `GET` | `/api/audit` | Raw audit log |
-| `GET` | `/api/incidents` | Incidents with AI-written reports |
+| `GET` | `/api/incidents` | Incidents with written reports |
 | `GET` | `/api/impact` | Cumulative impact metrics |
 | `POST` | `/api/inject` | Trigger a fault — `{"gpu_id": 0, "mode": "ecc_memory"}` |
 | `POST` | `/api/checkpoint` | Mark a job as just-saved — `{"gpu_id": 0}` |
-| `POST` | `/api/approve/{gpu_id}` | Approve a pending drain |
+| `POST` | `/api/approve/{gpu_id}` | Approve a pending drain (`recommend_only` mode) |
 | `POST` | `/api/mode` | Switch control mode |
 | `POST` | `/api/reset` | Return the cluster to healthy |
 
@@ -582,27 +982,36 @@ Fault modes: `ecc_memory`, `thermal_runaway`, `power_instability`.
 
 ---
 
-## Architecture
+## 12. Repository map
 
 ```
 autopilot/
-  telemetry/     synthetic.py  — fault-physics simulator
-                 dcgm.py       — real dcgm-exporter via Prometheus
-  features/      67 trend features: lag · slope · volatility · acceleration
-  model/         dataset · train · scorer · baseline (static-rule comparison)
-  auditor/       scorer.py     — safe target selection
-                 costmodel.py  — move-or-wait arithmetic
-  controller/    policy.py     — hysteresis + cooldown
-                 engine.py     — the watch/predict/decide/heal loop
-  orchestrator/  simulated.py  — in-memory placement
-                 kubernetes.py — real cordon/evict/reschedule
-  narrator/      grounded incident reports + deterministic fallback
-  store/         SQLite — telemetry, predictions, events, audit log, incidents
-  api/           FastAPI + server-sent events
-  data/          MIT Supercloud baseline derivation
-dashboard/       Streamlit operations view
-portal/          React 19 + Tailwind 4 public portal
-scripts/         demo.sh · kind-up.sh · watch.sh · fetch-supercloud.sh
+  config.py        every mode switch and tunable, in one place
+  telemetry/       base.py       — the GpuSample contract + TelemetrySource ABC
+                   synthetic.py  — fault-physics simulator
+                   dcgm.py       — real dcgm-exporter via Prometheus
+  features/        pipeline.py   — 67 trend features: now · delta · slope · std · accel
+  model/           dataset.py    — episode generation, episode-wise splitting
+                   train.py      — LightGBM + isotonic calibration + threshold selection
+                   scorer.py     — live inference
+                   baseline.py   — the static-rule comparison table
+  auditor/         scorer.py     — safe target selection      ← Final Round task
+                   costmodel.py  — move-or-wait arithmetic    ← Final Round task
+  controller/      policy.py     — hysteresis + cooldown
+                   engine.py     — the watch/predict/decide/heal loop
+  orchestrator/    base.py       — the Orchestrator ABC
+                   simulated.py  — in-memory placement
+                   kubernetes.py — real cordon/evict/reschedule
+  narrator/        reporter.py   — grounded incident reports + deterministic fallback
+  store/           db.py         — SQLite: telemetry, predictions, events, audit, incidents
+  api/             server.py     — FastAPI + server-sent events
+  data/            supercloud.py — MIT Supercloud baseline derivation
+  verify.py        the end-to-end proof run by `make verify`
+
+dashboard/         app.py        — Streamlit operations view
+portal/src/        App.tsx · hooks.ts · types.ts
+                   components/   GpuCard · Pipeline · Charts · Auditor · Logs · ModelQuality
+scripts/           demo.sh · kind-up.sh · watch.sh · fetch-supercloud.sh
 ```
 
 **Stack:** Python 3.12 · LightGBM · scikit-learn · FastAPI · Kubernetes Python
@@ -611,15 +1020,20 @@ client · Streamlit · React 19 · Vite · Tailwind 4 · SQLite
 ### Design decisions
 
 - **LightGBM rather than deep learning.** The input is tabular telemetry with 67
-  features. It trains in 3 minutes on CPU with no GPU required, and feature
-  importances are directly inspectable.
+  features. It trains in minutes on CPU with no GPU required, and feature
+  importances are directly inspectable — which matters when an operator asks
+  *why*.
 - **Isotonic calibration.** The controller acts on a probability threshold, so
   "0.65" must genuinely mean 65%. A Brier score of 0.024 confirms it does.
 - **Hysteresis and cooldown.** Draining a healthy GPU is worse than the failure
   being avoided, so two consecutive threshold breaches are required before any
   action is taken.
 - **Rule-based controller and cost model, not reinforcement learning.** Every
-  action must be explainable to an operator in a single sentence.
+  action must be explainable to an operator in a single sentence. *"The model
+  decided"* is not an auditable answer.
+- **An abstract base class at each hardware boundary.** `TelemetrySource` and
+  `Orchestrator` are ABCs with two implementations each. That is what makes the
+  simulator and the real cluster genuinely the same system.
 - **The incident narrator is never load-bearing.** A generative model writes the
   explanation; a deterministic template takes over if the API is unavailable, and
   every response is validated before display. The narrator explains — it never
@@ -627,7 +1041,111 @@ client · Streamlit · React 19 · Vite · Tailwind 4 · SQLite
 
 ---
 
-## Team
+## 13. Glossary
+
+Everything in this README, in plain English.
+
+**Hardware and monitoring**
+
+| Term | Meaning |
+|---|---|
+| **GPU** | Graphics Processing Unit — the chip that does the maths for AI training |
+| **DCGM** | *Data Center GPU Manager*. NVIDIA's official tool for reading GPU health sensors. Autopilot's field names come straight from it |
+| **`dcgm-exporter`** | A service that publishes DCGM readings so Prometheus can collect them |
+| **Prometheus** | The standard open-source system for storing time-series metrics |
+| **ECC** | *Error-Correcting Code* — memory that can detect and fix bit errors |
+| **SBE** | *Single-Bit Error*. Corrected automatically. Common, survivable — **but their acceleration is the earliest warning of memory failure** |
+| **DBE** | *Double-Bit Error*. **Uncorrectable and fatal.** Arrives late: by then the job is already dying |
+| **XID** | An NVIDIA driver error code for a fatal GPU event. What most alerting is built on — and it fires ~24 s before death |
+| **HBM** | *High Bandwidth Memory* — the fast memory stacked next to the GPU die |
+| **VRAM / framebuffer** | The GPU's own memory. A job that does not fit in it crashes on arrival |
+| **Throttling** | The GPU slowing itself down to avoid overheating, typically near 83 °C |
+
+**Cluster operations**
+
+| Term | Meaning |
+|---|---|
+| **Kubernetes / k8s** | The standard system for running workloads across many machines |
+| **Node** | One machine in a cluster. Here, one GPU maps to one node |
+| **Cordon** | Mark a node *"do not put new work here."* Existing work keeps running |
+| **Drain** | Cordon, then move the existing work off |
+| **Evict** | Ask Kubernetes to stop a specific pod, politely and through the proper API |
+| **Reschedule** | Start the job again on a different node |
+| **Checkpoint** | A saved copy of training progress. Recovery means going back to the last one — everything since is lost |
+| **`kind`** | *Kubernetes IN Docker* — runs a throwaway real cluster on your laptop |
+| **MTTR** | *Mean Time To Recovery* — average time from detecting a problem to being healthy again |
+| **Synchronous training** | Every GPU must finish each step before any can continue. It is why one failure stops all of them |
+
+**Machine learning**
+
+| Term | Meaning |
+|---|---|
+| **LightGBM** | A gradient-boosted decision-tree algorithm. Fast, CPU-only, and inspectable |
+| **Feature** | One number fed to the model. Autopilot builds 67 from 12 raw sensors |
+| **Episode** | One simulated GPU's life from start to finish. The unit of training data — and the unit of the train/test split |
+| **Horizon** | The question the model answers: *will this fail within the next 90 seconds?* |
+| **Precision** | Of the alarms raised, how many were real. Low precision = crying wolf |
+| **Recall** | Of the real failures, how many were caught. Low recall = missing failures |
+| **F1** | The single number balancing precision and recall |
+| **PR-AUC** | Area under the precision-recall curve — quality across *all* thresholds, not just the chosen one. Better than ROC-AUC for rare events |
+| **Brier score** | How honest the probabilities are. Lower is better; 0.024 means "70%" really happens about 70% of the time |
+| **Calibration** | Making probability outputs mean what they say. Autopilot uses isotonic regression |
+| **Lead time** | Seconds between the alarm and the failure. **The metric that decides whether you can act** |
+| **Leakage** | Accidentally letting test information into training. The reason the split is by episode, and the threshold chosen on validation |
+| **Hysteresis** | Requiring a condition to hold for several samples before acting. Kills single-sample flapping |
+
+---
+
+## 14. Questions we expect
+
+**Is this a real system or a simulation?**
+Both, deliberately. Telemetry and fault injection are simulated by default; the
+feature pipeline, model, controller, auditor and — with one environment variable —
+the Kubernetes orchestration are real. The UI shows which mode is active at all
+times. See [What is real, and what is simulated](#8-what-is-real-and-what-is-simulated).
+
+**Why not just use a temperature threshold?**
+Because thresholds see levels, not trends, and they are late. Every static rule we
+could construct is in the [Results](#5-results) table. The best of them gives 24
+seconds of warning; Autopilot gives 100.
+
+**How can you predict failures without real failure data?**
+We cannot, and we do not claim to. No organisation publishes telemetry from its
+dying GPUs. What we do: take **real** healthy baselines from the MIT Supercloud
+Dataset, apply **published** fault-mode frequencies from a 1,250-GPU field study,
+and drive degradation with **documented** physics. The honest framing is that the
+baseline is real and the degradation curve is derived. See
+[Data provenance](#data-provenance).
+
+**What happens if the model is wrong?**
+Two things limit the damage. Hysteresis means one bad sample cannot trigger
+anything. The cost model means a false alarm on a recently-checkpointed job is
+*declined* rather than executed. And the false-alarm rate is displayed rather than
+hidden — at 0.87 precision it sits near 13%, which is what it should be.
+
+**What if there is no safe GPU to move to?**
+It escalates to a human instead of guessing, and says why:
+*"no healthy GPU available to migrate onto."* Verified by injecting faults into
+every GPU at once — three heal, the fourth escalates, nothing crashes.
+
+**Does the AI make the decisions?**
+No. A machine-learning model produces a probability; a **rule-based** controller
+and a **plain-arithmetic** cost model decide what to do with it. A generative
+model writes the human-readable incident report afterwards, and is validated
+before display. It explains; it never decides.
+
+**Can I break it?**
+Please try. Inject into every GPU at once. Inject repeatedly. Press Reset
+mid-migration. Restart the backend while the portal is open — it reconnects.
+
+**Would this work on a real cluster?**
+The orchestration path already does; that column is verified in `kubectl`. The
+telemetry path needs `dcgm-exporter` and a KVM-virtualised host with ECC-capable
+GPUs for injection. See [Against real GPUs](#against-real-gpus).
+
+---
+
+## 15. Team and attribution
 
 **Cortex Crew** — Daffodil International University
 
@@ -639,7 +1157,7 @@ client · Streamlit · React 19 · Vite · Tailwind 4 · SQLite
 
 Mentor: Md. Abdul Hye Zebon, Department of Software Engineering, DIU
 
-## Attribution
+### Attribution
 
 > Samsi, S., Weiss, M., Bestor, D., et al. "The MIT Supercloud Dataset."
 > *2021 IEEE High Performance Extreme Computing Conference (HPEC)*, 2021.
