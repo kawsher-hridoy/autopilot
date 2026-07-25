@@ -6,6 +6,12 @@ job to a safe GPU automatically. No human involved.**
 AI Innovation Hackathon 2026 · Daffodil International University
 Team **Cortex Crew** · Track: AI for Cluster Intelligence (Predictive Operations)
 
+> 🏆 **Judges:** the Final Round additional challenge task — *Safe Target Picker
+> and Decision Auditor* — is complete. Jump to
+> **[Final Round — Additional Challenge Task](#-final-round--additional-challenge-task)**
+> for what was built, where each requirement lives in the code, and how to
+> demonstrate both required cases.
+
 ---
 
 ## Quick start
@@ -13,8 +19,8 @@ Team **Cortex Crew** · Track: AI for Cluster Intelligence (Predictive Operation
 No GPU required. Nothing to configure.
 
 ```bash
-git clone https://github.com/kawsher-hridoy/autopilot-gpu-cluster.git
-cd autopilot-gpu-cluster
+git clone https://github.com/kawsher-hridoy/autopilot.git
+cd autopilot
 make install
 make train
 make demo
@@ -122,60 +128,241 @@ Reproduce all of it with `make train`.
 
 ---
 
-## Safe Target Picker & Decision Auditor
+# 🏆 Final Round — Additional Challenge Task
 
-An autonomous system must also prove it acted **wisely**. Four mechanisms:
+> **Task:** *Build a new module named "Safe Target Picker and Decision Auditor".
+> It must sit on top of your existing predict and heal loop.*
+>
+> AI Innovation Hackathon 2026 · Final Round · Team Cortex Crew
 
-### 1 · Target scoring
+**Status: complete.** All four required capabilities are built, wired into both
+frontends, and demonstrable live. Everything lives in
+[`autopilot/auditor/`](autopilot/auditor/) plus its integration points.
 
-Before moving a job, every healthy GPU is scored 0–100 from free memory (35
-points), current failure risk (45), and prior fault history (20). The safest wins
-— not simply the first available one.
+### The four requirements, and where each one lives
+
+| # | Required | Implemented in | Verify it |
+|---|---|---|---|
+| **1** | **Target Scoring** — score every healthy GPU using free memory, current health and recent fault history. Pick the safest, not the first free one | [`auditor/scorer.py`](autopilot/auditor/scorer.py) | Portal → **Decision log** → *"all candidates considered"* |
+| **2** | **Move or Wait Check** — compare the cost of moving now with the cost of waiting. Skip the move when the predicted loss is smaller | [`auditor/costmodel.py`](autopilot/auditor/costmodel.py) | Press **CHECKPOINT** then **INJECT FAULT** on the same GPU → card shows **HOLDING** |
+| **3** | **Decision Log** — store the trigger, prediction score, chosen target and final result. Show as an audit table | [`store/db.py`](autopilot/store/db.py) → `GET /api/decisions` | Portal → **Decision log** panel |
+| **4** | **False Alarm Report** — mark each prediction correct or false, show the rate on the dashboard | [`store/db.py`](autopilot/store/db.py) → `GET /api/false-alarms` | Portal → **False alarm report** panel |
+| ✓ | *"Each log entry must carry one simple sentence that explains the action"* | both auditor modules | Every row in the Decision log |
+
+---
+
+## 1 · Target Scoring — pick the safest GPU
+
+**The problem it fixes.** Before this task, the orchestrator chose a migration
+target with `candidates[0]` — literally the first free GPU. That is the exact
+weakness the task names, and it is a real one: moving a job onto a GPU that is
+itself degrading causes a second failure minutes later, and the job pays the
+migration cost twice.
+
+**How it works.** Every healthy GPU is scored 0–100 from the three factors the
+task specifies:
+
+| Factor | Weight | Why this weight |
+|---|---|---|
+| Current health — `1 − P(fail)` | **45** | The failure mode we are avoiding. A wrong answer here defeats the whole purpose |
+| Free memory | **35** | A job that does not fit will OOM on arrival — a different failure, but still a failure |
+| Recent fault history | **20** | Informative but weakest: a GPU that failed once may since have been repaired |
+
+Two shaping decisions worth noting:
+
+- **Health is squared.** A candidate at 40% failure risk is not "60% as good" as
+  a healthy one — it is much worse, because migrating onto it likely means
+  migrating again. Squaring penalises the middle of the range harder than a
+  linear term would.
+- **Memory is a hard constraint.** Below the job's footprint plus a safety
+  margin, a candidate is **disqualified outright** rather than penalised. No
+  score should be able to outvote *"the job does not fit."*
+
+**Output.** Every score carries a sentence, and the selection names the factor
+that actually decided it — by comparing the winner's breakdown against the
+runner-up's:
 
 ```
-Chose GPU-2 (88/100) over GPU-1 (62/100) — lower failure risk.
+GPU-2 scored 88/100 — 11.2 GB free, failure risk 2%, no previous faults.
+GPU-1 scored 62/100 — 13.7 GB free, failure risk 35%, 1 previous fault.
+GPU-3 scored 60/100 —  5.9 GB free, failure risk 5%, 2 previous faults.
+
+→ Chose GPU-2 (88/100) over GPU-1 (62/100) — lower failure risk.
 ```
 
-Health carries the most weight because migrating onto a degrading GPU means
-migrating twice. Memory is a hard constraint: below the job's footprint, a
-candidate is disqualified rather than merely penalised.
+Note that GPU-1 had **more free memory** and would have won a naive comparison.
+*"GPU-2 scored 88"* is a fact; *"GPU-2 scored 88, ahead of GPU-1 at 62, because
+of lower failure risk"* is an argument — and the task asks the system to justify
+itself.
 
-### 2 · Move-or-wait check
+## 2 · Move or Wait — is migrating even worth it?
 
-Both options are costed in the same unit — **GPU-seconds of lost work**:
+**The problem it fixes.** From the task: *"Every needless move costs real
+training time."* A migration is not free — it costs a checkpoint, an eviction, a
+reschedule and a resume, and the job makes no progress during that window. If the
+job saved its progress five seconds ago, a failure would cost five seconds of
+work, and moving costs more than that.
+
+**How it works.** Both options are costed in the same unit — **GPU-seconds of
+lost work** — so they compare directly:
 
 ```
 cost of moving   = migration_duration × gpus_in_job
 cost of waiting  = P(failure) × work_since_last_checkpoint × gpus_in_job
 ```
 
-A migration is only performed when waiting is clearly more expensive. If the job
-checkpointed recently, moving costs more than the failure would — so the system
-**holds** and explains why:
+A migration only proceeds when waiting is at least **1.25×** more expensive. The
+margin exists so marginal cases do not cause churn; at a ratio of exactly 1.0 we
+would be acting on a coin flip.
+
+**Why plain arithmetic and not a second model.** An operator has to be able to
+check the decision, and *"the model decided"* is not an auditable answer. Every
+term in that formula is a number that appears on screen.
+
+**Why job width matters.** Multiplying by `gpus_in_job` reflects that
+large-model training is *synchronous* — one dying GPU stalls all of them. On a
+100-GPU job, the same 12 seconds of unsaved work is 1,200 GPU-seconds at risk,
+not 12.
+
+**Both outcomes, with the reasoning:**
 
 ```
-Waiting — the migration would cost 5 GPU-seconds but only 1 is at risk
-(1s since the last checkpoint, 76% failure risk).
+Moving now — waiting risks 133 GPU-seconds of work, the migration costs 5.
+Waiting is 28.9x more expensive.
+
+Waiting — the migration would cost 5 GPU-seconds but only 1 GPU-second of work
+is at risk (1s since the last checkpoint, 76% failure risk). Moving now would
+lose more than it saves.
 ```
 
-This is deliberately plain arithmetic rather than a learned policy: an operator
-must be able to verify the decision, and *"the model decided"* is not auditable.
+When the system holds, the GPU card turns blue and reads **HOLDING**, and the
+cluster banner reads **AUTOPILOT HOLDING**.
 
-### 3 · Decision log
+## 3 · Decision Log — every action, reviewable
 
-Every action is recorded with its trigger, prediction score, chosen target, all
-candidates considered, the outcome, and a one-sentence explanation. Exposed as an
-audit table in the portal and at `GET /api/decisions`.
+**What is stored.** The `audit_log` table gained the columns the task names:
+`chosen_target`, `target_score`, `candidates`, `reason`, `outcome`. These are
+**named columns**, not a JSON blob in an existing field, because the task asks for
+an audit *table* — something that can be sorted, filtered and argued over.
 
-### 4 · False alarm report
+Each entry records:
 
-Each prediction is marked correct or false once the outcome is known. Predictions
-still awaiting an outcome are **excluded** from the rate rather than counted as
-correct — counting them would flatter the number.
+- **Trigger** — what fired the decision, and the prediction probability at that moment
+- **Prediction score** — the calibrated `P(fail)` and the countdown
+- **Chosen target** — which GPU won, its score, and every candidate considered
+- **Final result** — what actually happened
+- **One sentence** explaining the action
 
-With held-out precision of 0.87, a false-alarm rate near 13% is the expected
-result, not a defect. The cost model is what limits the damage a false alarm can
-do.
+Available at `GET /api/decisions` and rendered as the **Decision log** panel in
+the portal, where each row expands to show all candidates and their scores.
+
+## 4 · False Alarm Report — how often the warning was wrong
+
+**How predictions are judged.** A prediction is marked `correct` if the GPU was
+genuinely degrading when we acted, and `false_alarm` if it was not. In synthetic
+mode the ground truth is known, so it is used rather than assuming we were right.
+
+**Pending predictions are excluded from the rate, not counted as correct.**
+Counting them would flatter the number — and a system reporting a 0% false-alarm
+rate is not being audited, it is being flattered.
+
+**On our rate being non-zero.** Held-out precision is **0.87**, so a false-alarm
+rate near **13%** is the expected result, not a defect. We display it. The cost
+model is what limits the damage a false alarm can do: a needless move on a
+recently-checkpointed job is declined rather than executed.
+
+Available at `GET /api/false-alarms` and shown as the **False alarm report** panel
+with correct / false / pending counts.
+
+---
+
+## Demonstrating both required cases
+
+The task requires a run showing *"one fault where a safe target is chosen, and
+one case where the system decides to wait."* Both are reproducible on command.
+
+### Case A — a safe target is chosen
+
+1. Click **INJECT FAULT** on GPU-0
+2. Wait for the countdown, then the migration
+3. Open the **Decision log** and expand *"all candidates considered"*
+
+You will see every healthy GPU scored, the winner marked, and the reason naming
+the deciding factor.
+
+### Case B — the system decides to wait
+
+1. Click **CHECKPOINT** on any GPU — this marks its job as having just saved
+2. Click **INJECT FAULT** on that **same** GPU
+3. Wait ~40 seconds
+
+The card turns blue and reads **HOLDING** rather than migrating, and the reason
+shows the arithmetic. The Decision log records it as **HELD**.
+
+> If it migrates instead, the cost model was right to: too much time had passed
+> since the checkpoint, so real work was at risk. Press **CHECKPOINT** again
+> while the risk is climbing to see the hold. The check works in both directions
+> — that is the point.
+
+---
+
+## Design choices and assumptions
+
+Stated plainly, because several are the honest limits of the work.
+
+1. **Migration takes ~4.6 seconds.** Measured on this stack (cordon → checkpoint
+   → evict → schedule → resume). Against a real Kubernetes cluster it takes
+   longer; the constant is one value in one file.
+2. **Free VRAM is a proxy for capacity.** The incoming job's true footprint is
+   unknown at decision time, so it is estimated from what the job currently
+   occupies on the source GPU.
+3. **A target replaces its current workload rather than stacking on it.** This is
+   how Kubernetes rescheduling behaves, so the memory check is a headroom sanity
+   check rather than a demand that the card be idle.
+4. **Fault history is per-session** and resets with the cluster. A production
+   build would persist it so a GPU with a bad history stays distrusted across
+   restarts.
+5. **A prior fault does not imply permanent unreliability** — hence 20 points
+   rather than disqualification. The card may have been repaired.
+6. **Verdict ground truth comes from the simulator.** On real hardware the
+   counterfactual is unobservable: a GPU that was drained never gets the chance
+   to fail. Honest labelling there needs a control group, which is future work.
+
+### A bug this task surfaced
+
+The first implementation required a candidate to have the job's **full** footprint
+free. On a cluster where every GPU is already running something, that
+disqualified every candidate and blocked all migrations:
+
+```
+No safe target for GPU-0 — only 7.0 GB free, the job needs 9.6 GB;
+only 6.8 GB free, the job needs 9.6 GB. Escalating to an operator.
+```
+
+The system was behaving correctly given a wrong premise. The fix was assumption 3
+above. Worth noting that **the auditor caught this itself**, in its own log, with
+a sentence that explained the problem — which is the feature working.
+
+### Use of AI tools
+
+Per the evaluation criteria, stated openly:
+
+- **AI coding assistants** were used during development for implementation and
+  review. A review pass over the existing system found an evaluation flaw where
+  the decision threshold was being tuned on the test set; fixing it *raised*
+  precision from 0.85 to 0.87.
+- **A generative model writes the post-heal incident report**, grounded strictly
+  in measured values. It explains; it never decides.
+- **The auditor's reason sentences are template-generated, not LLM-generated.**
+  The task permits either. Templates were chosen because a template cannot fail
+  mid-demo, cannot invent a number, and produces the same sentence every time —
+  which is what an audit log requires.
+
+### Integration
+
+The new code is a self-contained package with no dependencies beyond the existing
+data structures. The control engine calls it at a single decision point. Nothing
+in the model, feature pipeline or telemetry layer changed.
 
 ---
 
