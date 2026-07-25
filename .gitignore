@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+
+# Generated at runtime — recreated by `make train`
+data/*.db
+data/*.db-wal
+data/*.db-shm
+data/supercloud/
+data/supercloud_profile.json
+models/*.joblib
+models/*.json
+.run/
+
+# Secrets
+.env
+
+# Node
+node_modules/
+portal/dist/
+portal/.vite/
+
+# OS
+.DS_Store
+*.swp

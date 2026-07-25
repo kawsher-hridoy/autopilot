@@ -1,0 +1,32 @@
+[project]
+name = "autopilot"
+version = "1.0.0"
+description = "Autopilot — the self-healing GPU cluster. Predict GPU failure, heal the cluster autonomously."
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=1.26",
+    "pandas>=2.2",
+    "scikit-learn>=1.5",
+    "lightgbm>=4.5",
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.32",
+    "pydantic>=2.9",
+    "pydantic-settings>=2.6",
+    "httpx>=0.27",
+    "streamlit>=1.40",
+    "plotly>=5.24",
+    "kubernetes>=31.0",
+    "anthropic>=0.40",
+    "joblib>=1.4",
+]
+
+[project.scripts]
+autopilot = "autopilot.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["autopilot"]
+
