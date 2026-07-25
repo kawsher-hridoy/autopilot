@@ -171,17 +171,21 @@ work fine.
 git clone https://github.com/kawsher-hridoy/autopilot.git
 cd autopilot
 
-make install     # ~2 min  — creates .venv, installs Python deps + portal deps
-make train       # ~2-3 min — generates 520 episodes and trains the model (CPU only)
+make install     # ~2 min — creates .venv, installs Python deps + portal deps
 make demo        # starts all three services and prints the URLs
 ```
 
 Then open **<http://localhost:5173>** and click **INJECT FAULT** on any GPU card.
 
-> The trained model is **not** committed to the repo — `make train` builds it. It
-> is fully deterministic (fixed seeds), so you will reproduce the numbers in
-> [Results](#5-results) exactly. `make demo` will train automatically if you skip
-> the step.
+> **Nothing else to download.** The trained model (`models/failure_model.joblib`)
+> and the dataset sample it is grounded in (`data/supercloud/`) are both
+> committed, so `make demo` starts immediately and the Model Quality panel is
+> populated on first load.
+>
+> Training data is *generated*, not stored — `make train` synthesises 520
+> episodes from fixed seeds and retrains in ~2-3 min on CPU. Run it if you want
+> to reproduce [Results](#5-results) yourself; you do not need it to run the
+> demo. If you ever delete the model, `make demo` retrains on demand.
 
 ### The three services, and which one to look at
 
@@ -217,7 +221,9 @@ make clean       # delete the local database and caches
 python3 -m venv .venv
 .venv/bin/pip install -e .
 
-# 2 — Train the failure model (~2-3 min, CPU only)
+# 2 — Optional: retrain the failure model (~2-3 min, CPU only).
+#     A trained model already ships in models/ — skip unless you want to
+#     reproduce it, or you deleted it.
 .venv/bin/python -m autopilot.model.train
 
 # 3 — Backend API
@@ -245,7 +251,8 @@ above.
 | `make demo` exits with *"No venv"* | `make install` did not complete | Re-run `make install`, or use the manual setup above |
 | `Address already in use` | Ports 8000 / 8501 / 5173 are taken by an older run | `pkill -f uvicorn` and `pkill -f streamlit`, then retry. The ports are fixed in the `Makefile` if you need to change them |
 | *"Skipping portal"* during `make demo` | `portal/node_modules` is missing | `cd portal && bun install` (or `npm install`) |
-| No model found | `make train` was never run | `make train`, or just re-run `make demo` — it trains on demand |
+| No model found | `models/failure_model.joblib` was deleted — it ships with the repo | `make train`, or just re-run `make demo` — it trains on demand |
+| `ModuleNotFoundError` after `make install` | A different virtualenv was active in your shell and captured the install | `deactivate`, then `make install` again. The `Makefile` pins `VIRTUAL_ENV` to guard against this |
 | A fault was injected but nothing happened after 2 min | The cost model may have **declined** the move on purpose | Open the decision log — a `HELD` entry with its arithmetic is a correct outcome, not a bug |
 | Incident reports look templated, not AI-written | `AUTOPILOT_NARRATOR_API_KEY` is unset | Expected and safe — see [Configuration](#configuration). The template is always accurate |
 
@@ -361,11 +368,12 @@ ahead, which is.
 > Existing tools hand you an obituary. Autopilot hands you a head start.
 
 Supporting metrics: F1 0.90 · PR-AUC 0.94 · Brier 0.024 (well calibrated) ·
-lead time p10–p90 76–132 s. Train precision 0.93 vs test 0.87 — the gap is small,
+lead time p10–p90 76–130 s. Train precision 0.93 vs test 0.87 — the gap is small,
 so the model is not overfit.
 
-Reproduce all of it with `make train` — the seeds are fixed, so the numbers are
-the numbers. Why this evaluation is trustworthy:
+The model that produced these numbers is committed, and `models/metrics.json`
+holds the full evaluation. Reproduce all of it with `make train` — the seeds are
+fixed, so the numbers are the numbers. Why this evaluation is trustworthy:
 [Why the evaluation holds up](#why-the-evaluation-holds-up).
 
 ---
@@ -767,9 +775,18 @@ healthy-operation telemetry only; organisations do not publish their dying GPUs.
 So the baseline the simulator degrades *from* is real, and the degradation curve
 is physics-derived. That distinction is stated rather than blurred.
 
+**Check it yourself — the evidence is in the repo.** The four Supercloud job
+traces (3.7 MB, 74,201 readings) are committed under `data/supercloud/`, along
+with the derived summary in `data/supercloud_profile.json` and the attribution
+and licence in [`data/supercloud/README.md`](data/supercloud/README.md). Nothing
+to download.
+
 ```bash
-./scripts/fetch-supercloud.sh    # ~4 MB, reproduces the baselines
+python -m autopilot.data.supercloud   # re-derives the baselines from the CSVs
 ```
+
+That rewrites `data/supercloud_profile.json`; diff it against the committed copy
+to confirm the numbers quoted above come out of the data.
 
 ### Why the evaluation holds up
 
@@ -854,7 +871,18 @@ make train
 Regenerates 520 episodes, retrains, and prints the full evaluation including the
 static-rule comparison table from [Results](#5-results). Seeds are fixed
 (`42` for generation, `7` and `17` for the splits), so the output is
-deterministic.
+deterministic — two runs on the same machine produce byte-identical metrics.
+
+It overwrites `models/failure_model.joblib` and `models/metrics.json`, both of
+which are committed. Retraining should reproduce the committed values exactly:
+
+```
+threshold 0.67 · precision 0.8745 · recall 0.9354 · F1 0.9039
+PR-AUC 0.9369 · Brier 0.0244 · lead median 100.4 s · 75/75 caught
+```
+
+`git diff models/metrics.json` afterwards is the cleanest check that the numbers
+quoted in this README came out of this code.
 
 ### Driving it from the command line
 
@@ -1012,7 +1040,17 @@ dashboard/         app.py        — Streamlit operations view
 portal/src/        App.tsx · hooks.ts · types.ts
                    components/   GpuCard · Pipeline · Charts · Auditor · Logs · ModelQuality
 scripts/           demo.sh · kind-up.sh · watch.sh · fetch-supercloud.sh
+
+models/            failure_model.joblib — the trained model, committed
+                   metrics.json         — its full held-out evaluation
+data/supercloud/   4 MIT Supercloud job traces (74,201 readings) + licence
+data/              supercloud_profile.json — baselines derived from those traces
 ```
+
+`models/` and `data/` are committed on purpose: the model so `make demo` starts
+without waiting for training, the traces so the provenance claims in
+[Data provenance](#data-provenance) can be checked offline. The SQLite database
+is *not* committed — it is created on first run.
 
 **Stack:** Python 3.12 · LightGBM · scikit-learn · FastAPI · Kubernetes Python
 client · Streamlit · React 19 · Vite · Tailwind 4 · SQLite

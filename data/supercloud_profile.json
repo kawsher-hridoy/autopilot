@@ -1,0 +1,138 @@
+{
+  "source": "MIT Supercloud Dataset (datacenter-challenge/202201/gpu)",
+  "citation": "Samsi, S., Weiss, M., Bestor, D., et al. 'The MIT Supercloud Dataset.' 2021 IEEE High Performance Extreme Computing Conference (HPEC). IEEE, 2021.",
+  "licence": "CC BY-NC-ND 4.0",
+  "files_analysed": [
+    "10047800340911-r4858666-n830961.csv",
+    "10351156330246-r7217787-n386398.csv",
+    "1059916241808-r9352821-n851693.csv",
+    "sample1.csv"
+  ],
+  "rows_analysed": 74201,
+  "load_threshold_pct": 50.0,
+  "idle": {
+    "DCGM_FI_DEV_GPU_TEMP": {
+      "n": 7196,
+      "mean": 45.92,
+      "std": 6.49,
+      "p05": 39.0,
+      "p50": 45.0,
+      "p95": 61.0,
+      "min": 35.0,
+      "max": 72.0
+    },
+    "DCGM_FI_DEV_MEMORY_TEMP": {
+      "n": 7196,
+      "mean": 44.22,
+      "std": 6.83,
+      "p05": 39.0,
+      "p50": 42.0,
+      "p95": 62.0,
+      "min": 35.0,
+      "max": 70.0
+    },
+    "DCGM_FI_DEV_POWER_USAGE": {
+      "n": 7196,
+      "mean": 55.98,
+      "std": 28.0,
+      "p05": 44.63,
+      "p50": 47.9,
+      "p95": 119.7,
+      "min": 26.22,
+      "max": 274.81
+    },
+    "DCGM_FI_DEV_GPU_UTIL": {
+      "n": 7196,
+      "mean": 2.82,
+      "std": 9.26,
+      "p05": 0.0,
+      "p50": 0.0,
+      "p95": 27.0,
+      "min": 0.0,
+      "max": 49.0
+    },
+    "DCGM_FI_DEV_MEM_COPY_UTIL": {
+      "n": 7196,
+      "mean": 1.34,
+      "std": 4.81,
+      "p05": 0.0,
+      "p50": 0.0,
+      "p95": 12.0,
+      "min": 0.0,
+      "max": 31.0
+    },
+    "DCGM_FI_DEV_FB_USED": {
+      "n": 7196,
+      "mean": 16608.98,
+      "std": 14741.0,
+      "p05": 0.0,
+      "p50": 30591.0,
+      "p95": 31023.0,
+      "min": 0.0,
+      "max": 31023.0
+    }
+  },
+  "loaded": {
+    "DCGM_FI_DEV_GPU_TEMP": {
+      "n": 67005,
+      "mean": 62.93,
+      "std": 8.91,
+      "p05": 41.0,
+      "p50": 68.0,
+      "p95": 70.0,
+      "min": 37.0,
+      "max": 74.0
+    },
+    "DCGM_FI_DEV_MEMORY_TEMP": {
+      "n": 67005,
+      "mean": 65.39,
+      "std": 10.63,
+      "p05": 44.0,
+      "p50": 72.0,
+      "p95": 75.0,
+      "min": 38.0,
+      "max": 80.0
+    },
+    "DCGM_FI_DEV_POWER_USAGE": {
+      "n": 67005,
+      "mean": 170.12,
+      "std": 50.79,
+      "p05": 106.22,
+      "p50": 182.44,
+      "p95": 247.0,
+      "min": 44.44,
+      "max": 286.82
+    },
+    "DCGM_FI_DEV_GPU_UTIL": {
+      "n": 67005,
+      "mean": 93.23,
+      "std": 8.62,
+      "p05": 72.0,
+      "p50": 100.0,
+      "p95": 100.0,
+      "min": 50.0,
+      "max": 100.0
+    },
+    "DCGM_FI_DEV_MEM_COPY_UTIL": {
+      "n": 67005,
+      "mean": 41.73,
+      "std": 21.47,
+      "p05": 11.0,
+      "p50": 52.0,
+      "p95": 69.0,
+      "min": 6.0,
+      "max": 85.0
+    },
+    "DCGM_FI_DEV_FB_USED": {
+      "n": 67005,
+      "mean": 19760.38,
+      "std": 14309.01,
+      "p05": 577.0,
+      "p50": 31023.0,
+      "p95": 31023.0,
+      "min": 0.0,
+      "max": 32449.0
+    }
+  },
+  "note": "Healthy-operation telemetry only \u2014 this dataset contains no failure labels. It grounds the simulator's baseline operating point; degradation curves come from documented failure physics."
+}

@@ -1,0 +1,195 @@
+{
+  "trained_at": 1784968178.9799533,
+  "train_duration_s": 163.5,
+  "model": "LightGBM + isotonic calibration",
+  "horizon_s": 90.0,
+  "sample_interval_s": 2.0,
+  "feature_window_s": 30.0,
+  "n_features": 67,
+  "decision_threshold": 0.67,
+  "test": {
+    "threshold": 0.67,
+    "precision": 0.8745,
+    "recall": 0.9354,
+    "f1": 0.9039,
+    "pr_auc": 0.9369,
+    "roc_auc": 0.9908,
+    "brier": 0.0244,
+    "n_samples": 24059,
+    "n_episodes": 156,
+    "positive_rate": 0.1403,
+    "lead_time": {
+      "episodes_evaluated": 75,
+      "episodes_caught": 75,
+      "detection_rate": 1.0,
+      "mean_s": 100.4,
+      "median_s": 100.4,
+      "p10_s": 75.7,
+      "p90_s": 129.9,
+      "min_s": 55.8,
+      "max_s": 153.4
+    }
+  },
+  "validation": {
+    "threshold": 0.67,
+    "precision": 0.8502,
+    "recall": 0.9499,
+    "f1": 0.8973,
+    "pr_auc": 0.927,
+    "roc_auc": 0.9905,
+    "brier": 0.0282,
+    "n_samples": 14066,
+    "n_episodes": 91,
+    "positive_rate": 0.1504,
+    "lead_time": {
+      "episodes_evaluated": 47,
+      "episodes_caught": 47,
+      "detection_rate": 1.0,
+      "mean_s": 108.6,
+      "median_s": 108.2,
+      "p10_s": 80.1,
+      "p90_s": 140.0,
+      "min_s": 75.8,
+      "max_s": 170.6
+    }
+  },
+  "train": {
+    "threshold": 0.67,
+    "precision": 0.9357,
+    "recall": 0.9683,
+    "f1": 0.9517,
+    "pr_auc": 0.9813,
+    "roc_auc": 0.9972,
+    "brier": 0.016,
+    "n_samples": 41561,
+    "n_episodes": 273,
+    "positive_rate": 0.1494,
+    "lead_time": {
+      "episodes_evaluated": 138,
+      "episodes_caught": 138,
+      "detection_rate": 1.0,
+      "mean_s": 97.2,
+      "median_s": 93.9,
+      "p10_s": 84.2,
+      "p90_s": 117.1,
+      "min_s": 59.5,
+      "max_s": 148.8
+    }
+  },
+  "baselines": [
+    {
+      "rule": "Any DBE error (DCGM default)",
+      "precision": 1.0,
+      "recall": 0.1834,
+      "f1": 0.31,
+      "episodes_caught": 24,
+      "episodes_total": 75,
+      "detection_rate": 0.32,
+      "median_lead_s": 44.0
+    },
+    {
+      "rule": "Core temp > 83 \u00b0C (throttle)",
+      "precision": 1.0,
+      "recall": 0.2083,
+      "f1": 0.3448,
+      "episodes_caught": 34,
+      "episodes_total": 75,
+      "detection_rate": 0.4533,
+      "median_lead_s": 42.2
+    },
+    {
+      "rule": "Memory temp > 90 \u00b0C",
+      "precision": 1.0,
+      "recall": 0.0356,
+      "f1": 0.0687,
+      "episodes_caught": 19,
+      "episodes_total": 75,
+      "detection_rate": 0.2533,
+      "median_lead_s": 12.3
+    },
+    {
+      "rule": "SBE rate > 5/s",
+      "precision": 0.9106,
+      "recall": 0.3321,
+      "f1": 0.4868,
+      "episodes_caught": 56,
+      "episodes_total": 75,
+      "detection_rate": 0.7467,
+      "median_lead_s": 69.6
+    },
+    {
+      "rule": "Any XID error",
+      "precision": 1.0,
+      "recall": 0.2919,
+      "f1": 0.4518,
+      "episodes_caught": 75,
+      "episodes_total": 75,
+      "detection_rate": 1.0,
+      "median_lead_s": 24.5
+    }
+  ],
+  "top_features": [
+    {
+      "name": "DCGM_FI_DEV_MEMORY_TEMP_std",
+      "importance": 495.0
+    },
+    {
+      "name": "DCGM_FI_DEV_ECC_SBE_VOL_TOTAL_total",
+      "importance": 399.3
+    },
+    {
+      "name": "DCGM_FI_DEV_ECC_SBE_VOL_TOTAL_rate_std",
+      "importance": 390.0
+    },
+    {
+      "name": "DCGM_FI_DEV_SM_CLOCK_std",
+      "importance": 324.3
+    },
+    {
+      "name": "DCGM_FI_DEV_MEMORY_TEMP_now",
+      "importance": 294.7
+    },
+    {
+      "name": "mem_core_temp_gap",
+      "importance": 261.3
+    },
+    {
+      "name": "DCGM_FI_DEV_GPU_TEMP_std",
+      "importance": 239.3
+    },
+    {
+      "name": "DCGM_FI_DEV_FB_USED_std",
+      "importance": 238.7
+    },
+    {
+      "name": "DCGM_FI_DEV_MEMORY_TEMP_slope",
+      "importance": 236.7
+    },
+    {
+      "name": "DCGM_FI_DEV_MEM_COPY_UTIL_std",
+      "importance": 225.0
+    },
+    {
+      "name": "DCGM_FI_DEV_GPU_TEMP_now",
+      "importance": 224.0
+    },
+    {
+      "name": "DCGM_FI_DEV_GPU_TEMP_slope",
+      "importance": 216.3
+    },
+    {
+      "name": "DCGM_FI_DEV_GPU_TEMP_accel",
+      "importance": 214.3
+    },
+    {
+      "name": "DCGM_FI_DEV_MEMORY_TEMP_delta",
+      "importance": 212.3
+    },
+    {
+      "name": "DCGM_FI_DEV_MEM_CLOCK_std",
+      "importance": 208.7
+    }
+  ],
+  "evaluation_note": "Held-out split is by whole episode, never by row \u2014 adjacent samples from one GPU are near-identical, so a row-wise split would leak. The decision threshold is chosen on a separate validation split and applied unchanged to the test set, so the reported precision is not inflated by tuning on the data it is scored against. Negative episodes include benign anomalies (thermal spikes, workload phase changes, SBE bursts) that resemble faults but never fail.",
+  "provenance": "Trained on simulated fault episodes, not a real failure fleet. Reported as a calibrated proof-of-concept."
+}

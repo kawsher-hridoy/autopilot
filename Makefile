@@ -14,9 +14,12 @@ help:
 	@echo "  make watch      Live cluster state in the terminal"
 	@echo "  make kind       Real Kubernetes cluster for live cordon/evict"
 
+# Installs into ./.venv regardless of any virtualenv already active in your
+# shell — without VIRTUAL_ENV pinned, `uv pip install` would silently install
+# into that other environment and leave this one empty.
 install:
 	uv venv
-	uv pip install -e .
+	VIRTUAL_ENV="$(CURDIR)/.venv" uv pip install -e .
 	cd portal && bun install
 
 train:

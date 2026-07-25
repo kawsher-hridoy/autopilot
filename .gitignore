@@ -5,15 +5,17 @@ __pycache__/
 venv/
 *.egg-info/
 
-# Generated at runtime — recreated by `make train`
+# Generated at runtime — safe to delete, recreated on the next run
 data/*.db
 data/*.db-wal
 data/*.db-shm
-data/supercloud/
-data/supercloud_profile.json
-models/*.joblib
-models/*.json
+data/episodes/
 .run/
+
+# NOTE: data/supercloud/, data/supercloud_profile.json and models/ ARE
+# committed on purpose. The dataset sample is the evidence behind the
+# provenance claims in the README, and the trained model lets `make demo`
+# start instantly instead of making you wait for training.
 
 # Secrets
 .env

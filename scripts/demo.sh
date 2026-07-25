@@ -8,10 +8,10 @@ cd "$(dirname "$0")/.."
 ROOT="$(pwd)"
 PY="${ROOT}/.venv/bin/python"
 
-[ -x "${PY}" ] || { echo "No venv. Run: uv venv && uv pip install -e '.[dev]'"; exit 1; }
+[ -x "${PY}" ] || { echo "No venv. Run: make install"; exit 1; }
 
 if [ ! -f "${ROOT}/models/failure_model.joblib" ]; then
-  echo "==> No trained model found. Training now (~2 min)…"
+  echo "==> No trained model found. Training now (~2-3 min)…"
   "${PY}" -m autopilot.model.train
 fi
 
